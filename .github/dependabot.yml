@@ -5,6 +5,11 @@ updates:
     schedule:
       interval: weekly
     groups:
+      # @babel/preset-react pins @babel/core to its own major in
+      # peerDependencies, so a major bump of either alone fails npm ci.
+      babel:
+        patterns:
+          - "@babel/*"
       minor-and-patch:
         update-types:
           - minor

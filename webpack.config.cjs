@@ -19,7 +19,16 @@ module.exports = {
         test: /\.jsx?$/,
         loader: "babel-loader",
         exclude: /node_modules/,
-        options: { presets: ["@babel/preset-react"] },
+        // WHY classic, development off: JSX then compiles to createElement on the
+        // shared React singleton, and nothing depends on the env Babel runs in.
+        // Babel 8 defaults to the automatic runtime and turns development on
+        // unless NODE_ENV says otherwise, which pulls in react/jsx-dev-runtime,
+        // whose production build has no jsxDEV.
+        options: {
+          presets: [
+            ["@babel/preset-react", { runtime: "classic", development: false }],
+          ],
+        },
       },
     ],
   },
