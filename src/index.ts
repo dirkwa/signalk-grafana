@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import {
   ContainerHelperError,
   ManagedContainer,
@@ -13,14 +13,14 @@ import type {
 } from "signalk-container-helper";
 import { resolveGrafanaMounts } from "./mounts.js";
 import {
-  CERT_FILE,
+  CERTIFICATE_FILE,
   fetchUnverified,
   KEY_FILE,
   removeStagedCertificate,
   stageSignalkCertificate,
-  StagedCertificate,
   stagedCertificateDigest,
-} from "./tls.js";
+} from "signalk-container-helper/tls";
+import type { StagedCertificate } from "signalk-container-helper/tls";
 import { IRouter } from "express";
 import { Config, ConfigSchema } from "./config/schema.js";
 import {
@@ -158,15 +158,12 @@ function computeProvisioningHash(dataDir: string): string {
     .update(readDatasourceYaml("questdb.yaml"))
     .update("\0")
     .update(readDatasourceYaml("signalk.yaml"));
-  const certificate = stagedCertificateDigest(dataDir);
+  const certificate = stagedCertificateDigest(join(dataDir, TLS_DIR));
   if (certificate) hash.update("\0").update(certificate);
   return hash.digest("hex");
 }
 
-// WHY the fallback: plugins live at <configPath>/plugin-config-data/<id> when the server does not hand out its config path.
-function signalkConfigPath(app: App, dataDir: string): string {
-  return app.config?.configPath ?? resolve(dataDir, "..", "..");
-}
+const TLS_DIR = "tls";
 
 const NO_CERTIFICATE =
   "HTTPS is on, but Signal K has no certificate (ssl-cert.pem and ssl-key.pem in its " +
@@ -222,13 +219,22 @@ export default (app: App) => {
   let currentContainerConfig: ContainerConfig | null = null;
   let panelRouter: IRouter | null = null;
   let updateRoutesRegistered = false;
-  // Set per start: whether Grafana serves the staged certificate.
+  // Set per start: whether Grafana serves the staged certificate, and why not when HTTPS is on.
   let certificate: StagedCertificate | null = null;
+  let httpsProblem: string | null = null;
 
   const grafanaUrl = (port: number) =>
     `${certificate ? "https" : "http"}://127.0.0.1:${port}`;
-  const grafanaFetch: FetchLike = (url, init) =>
-    certificate ? fetchUnverified(url, init) : fetch(url, init);
+  const grafanaFetch: FetchLike = fetchUnverified;
+
+  // WHY: later status lines (token approval) must not hide why Grafana serves http although HTTPS is on.
+  function reportStatus(msg: string): void {
+    if (httpsProblem) {
+      app.setPluginError(`${msg.replace(/\.+$/, "")}. ${httpsProblem}`);
+    } else {
+      app.setPluginStatus(msg);
+    }
+  }
 
   // Mounts GET/POST /api/update/{check,apply} against the ManagedContainer — serialized applies, manager-side release checking. Runs when both the router and the container exist, whichever arrives second.
   function registerUpdateRoutesOnce() {
@@ -366,13 +372,11 @@ export default (app: App) => {
     }
 
     certificate = null;
-    let httpsProblem: string | null = null;
+    httpsProblem = null;
+    const tlsDir = join(dataDir, TLS_DIR);
     if (config.https === true) {
       try {
-        certificate = stageSignalkCertificate(
-          signalkConfigPath(app, dataDir),
-          dataDir,
-        );
+        certificate = stageSignalkCertificate(app, tlsDir);
         if (!certificate) httpsProblem = NO_CERTIFICATE;
       } catch (err) {
         httpsProblem = `HTTPS is on, but Signal K's certificate could not be copied for Grafana (${err instanceof Error ? err.message : String(err)}), so Grafana serves plain http.`;
@@ -380,7 +384,7 @@ export default (app: App) => {
     }
     if (!certificate) {
       try {
-        removeStagedCertificate(dataDir);
+        removeStagedCertificate(tlsDir);
       } catch (err) {
         app.debug(
           `could not remove the staged certificate: ${err instanceof Error ? err.message : String(err)}`,
@@ -423,14 +427,13 @@ export default (app: App) => {
         image: "grafana/grafana",
         defaultTag: "latest",
         buildConfig: (tag) => ({ ...currentContainerConfig!, tag }),
-        readiness: { port: 3000, path: "/api/health", maxMs: 90_000 },
-        // WHY rewrite the scheme: the helper builds http:// readiness URLs, and with a certificate Grafana answers only TLS on that port.
-        fetchImpl: (url, init) =>
-          certificate
-            ? fetchUnverified(url.replace(/^http:/, "https:"), {
-                signal: init?.signal,
-              })
-            : fetch(url, { signal: init?.signal }),
+        readiness: {
+          port: 3000,
+          path: "/api/health",
+          maxMs: 90_000,
+          tls: () => certificate !== null,
+        },
+        fetchImpl: fetchUnverified,
         updates: {
           versionSource: { githubReleases: "grafana/grafana" },
           currentTag: () => currentConfig?.grafanaVersion ?? "latest",
@@ -464,10 +467,8 @@ export default (app: App) => {
       app.debug("could not set admin password");
     }
 
-    if (httpsProblem) {
-      app.setPluginError(httpsProblem);
-    } else if (healthy) {
-      app.setPluginStatus(
+    if (healthy) {
+      reportStatus(
         await startupStatusMessage(
           grafanaUrl(config.grafanaPort),
           grafanaFetch,
@@ -476,7 +477,7 @@ export default (app: App) => {
         ),
       );
     } else {
-      app.setPluginStatus(
+      reportStatus(
         `Grafana container started but not responding on port ${config.grafanaPort} — check container logs`,
       );
     }
@@ -532,7 +533,7 @@ export default (app: App) => {
         );
         return;
       case "requests-disabled":
-        app.setPluginStatus(
+        reportStatus(
           "Signal K device access requests are disabled. Enable them in " +
             "Security → Access Requests, or paste a token into the Grafana " +
             "Signal K datasource manually.",
@@ -545,7 +546,7 @@ export default (app: App) => {
         break;
     }
 
-    app.setPluginStatus(
+    reportStatus(
       "Awaiting Signal K token approval — see Security → Access Requests",
     );
     app.debug(
@@ -561,7 +562,7 @@ export default (app: App) => {
     );
     if (!token) {
       if (!tokenPollerCancelled) {
-        app.setPluginStatus(
+        reportStatus(
           "Signal K token request was denied or expired. Dashboards on a " +
             "secured server will not see paths until you restart the plugin " +
             "to request again.",
@@ -574,12 +575,10 @@ export default (app: App) => {
     app.debug(
       "Signal K token approved and cached; recreating Grafana container with auth",
     );
-    app.setPluginStatus(
-      "Signal K token approved — recreating Grafana container...",
-    );
+    reportStatus("Signal K token approved — recreating Grafana container...");
     try {
       await applyToken(dataDir, config, token);
-      app.setPluginStatus(
+      reportStatus(
         `Grafana running at port ${config.grafanaPort}${certificate ? " over HTTPS" : ""}`,
       );
     } catch (err) {
@@ -647,7 +646,7 @@ export default (app: App) => {
         ...(mounts.tlsDir
           ? {
               GF_SERVER_PROTOCOL: "https",
-              GF_SERVER_CERT_FILE: `${mounts.tlsDir}/${CERT_FILE}`,
+              GF_SERVER_CERT_FILE: `${mounts.tlsDir}/${CERTIFICATE_FILE}`,
               GF_SERVER_CERT_KEY: `${mounts.tlsDir}/${KEY_FILE}`,
             }
           : {}),
@@ -680,6 +679,7 @@ export default (app: App) => {
       currentConfig = null;
       sessionEndpoint = null;
       certificate = null;
+      httpsProblem = null;
     },
 
     registerWithRouter(router: IRouter) {

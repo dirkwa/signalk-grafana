@@ -165,7 +165,7 @@ The live-update gap is in the upstream `tkurki-signalk-datasource` plugin: it op
 
 ## Requirements
 
-- Node.js >= 22.16 (needs `node:sqlite` `backup()` for the SQLite checkpoint endpoint)
+- Node.js >= 24
 - [signalk-container](https://github.com/dirkwa/signalk-container) plugin
 - [signalk-questdb](https://github.com/dirkwa/signalk-questdb) plugin (with network set to `sk-network`)
 - Signal K server
