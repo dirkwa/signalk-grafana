@@ -46,8 +46,8 @@
     "signalk-container-helper": "^0.16.0"
   },
   "devDependencies": {
-    "@babel/core": "^7.29.0",
-    "@babel/preset-react": "^7.28.5",
+    "@babel/core": "^8.1.5",
+    "@babel/preset-react": "^8.1.5",
     "@eslint/js": "^10.0.1",
     "@signalk/server-api": "latest",
     "@types/express": "^5.0.0",
