@@ -18,6 +18,7 @@ export default function PluginConfigurationPanel({ configuration, save }) {
   const cfg = configuration || {};
 
   const [grafanaPort, setGrafanaPort] = useState(cfg.grafanaPort || 3001);
+  const [https, setHttps] = useState(cfg.https === true);
   const [grafanaVersion, setGrafanaVersion] = useState(
     cfg.grafanaVersion || "latest",
   );
@@ -87,6 +88,7 @@ export default function PluginConfigurationPanel({ configuration, save }) {
     save({
       ...cfg,
       grafanaPort,
+      https,
       grafanaVersion,
       adminPassword,
       anonymousAccess,
@@ -114,14 +116,16 @@ export default function PluginConfigurationPanel({ configuration, save }) {
           loading
             ? "Checking Grafana..."
             : isRunning
-              ? `v${status.version} · Port ${status.port}`
+              ? `v${status.version} · Port ${status.port}${
+                  status.protocol === "https" ? " · HTTPS" : ""
+                }`
               : "Not running"
         }
         state={isRunning ? "ok" : "error"}
         link={
           isRunning
             ? {
-                href: `http://${window.location.hostname}:${status.port}`,
+                href: `${status.protocol === "https" ? "https" : "http"}://${window.location.hostname}:${status.port}`,
                 label: "Open Grafana ↗",
               }
             : undefined
@@ -164,6 +168,18 @@ export default function PluginConfigurationPanel({ configuration, save }) {
           type="number"
           value={grafanaPort}
           onChange={numChange(setGrafanaPort)}
+        />
+      </FieldRow>
+
+      <FieldRow
+        label="HTTPS"
+        hint="serve Grafana with Signal K's certificate; needed when Signal K runs with SSL"
+      >
+        <input
+          type="checkbox"
+          style={S.checkbox}
+          checked={https}
+          onChange={(e) => setHttps(e.target.checked)}
         />
       </FieldRow>
 

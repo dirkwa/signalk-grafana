@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   GRAFANA_DATA_DIR,
   GRAFANA_PROVISIONING_DIR,
+  GRAFANA_TLS_DIR,
   MountResolution,
   resolveGrafanaMounts,
   shapeGrafanaMounts,
@@ -110,6 +111,51 @@ describe("shapeGrafanaMounts", () => {
   });
 });
 
+describe("shapeGrafanaMounts with a staged certificate", () => {
+  it("mounts a bind source at the standard certificate directory", () => {
+    const { volumes, env, tlsDir } = shapeGrafanaMounts(
+      { source: `${DATA_DIR}/provisioning`, subPath: "" },
+      { source: `${DATA_DIR}/grafana-data`, subPath: "" },
+      { source: `${DATA_DIR}/tls`, subPath: "" },
+    );
+    assert.deepEqual(volumes, {
+      [GRAFANA_PROVISIONING_DIR]: `${DATA_DIR}/provisioning`,
+      [GRAFANA_DATA_DIR]: `${DATA_DIR}/grafana-data`,
+      [GRAFANA_TLS_DIR]: `${DATA_DIR}/tls`,
+    });
+    assert.deepEqual(env, {});
+    assert.equal(tlsDir, GRAFANA_TLS_DIR);
+  });
+
+  it("finds it inside a parent-covering named volume shared with the data", () => {
+    const vol = "sk-config";
+    const { volumes, tlsDir } = shapeGrafanaMounts(
+      {
+        source: vol,
+        subPath: "plugin-config-data/signalk-grafana/provisioning",
+      },
+      {
+        source: vol,
+        subPath: "plugin-config-data/signalk-grafana/grafana-data",
+      },
+      { source: vol, subPath: "plugin-config-data/signalk-grafana/tls" },
+    );
+    assert.deepEqual(volumes, { [`/signalk-vols/${vol}`]: vol });
+    assert.equal(
+      tlsDir,
+      `/signalk-vols/${vol}/plugin-config-data/signalk-grafana/tls`,
+    );
+  });
+
+  it("reports no certificate directory without one", () => {
+    const { tlsDir } = shapeGrafanaMounts(
+      { source: `${DATA_DIR}/provisioning`, subPath: "" },
+      { source: `${DATA_DIR}/grafana-data`, subPath: "" },
+    );
+    assert.equal(tlsDir, undefined);
+  });
+});
+
 describe("resolveGrafanaMounts", () => {
   it("falls back to in-container paths without a resolveHostPath method", async () => {
     const { volumes, env } = await resolveGrafanaMounts(undefined, DATA_DIR);
@@ -158,5 +204,23 @@ describe("resolveGrafanaMounts", () => {
       GF_PATHS_PROVISIONING: "/signalk-vols/cfg-vol/provisioning",
       GF_PATHS_DATA: "/signalk-vols/cfg-vol/grafana-data",
     });
+  });
+
+  it("resolves the certificate directory like the others", async () => {
+    const asked: string[] = [];
+    const resolver = {
+      resolveHostPath: async (absPath: string): Promise<MountResolution> => {
+        asked.push(absPath);
+        return { source: `/host${absPath}`, subPath: "" };
+      },
+    };
+    const { volumes, tlsDir } = await resolveGrafanaMounts(
+      resolver,
+      DATA_DIR,
+      `${DATA_DIR}/tls`,
+    );
+    assert.equal(asked[2], `${DATA_DIR}/tls`);
+    assert.equal(volumes[GRAFANA_TLS_DIR], `/host${DATA_DIR}/tls`);
+    assert.equal(tlsDir, GRAFANA_TLS_DIR);
   });
 });
