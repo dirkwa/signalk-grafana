@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   ContainerHelperError,
   ManagedContainer,
@@ -12,6 +12,15 @@ import type {
   ContainerManagerApi,
 } from "signalk-container-helper";
 import { resolveGrafanaMounts } from "./mounts.js";
+import {
+  CERT_FILE,
+  fetchUnverified,
+  KEY_FILE,
+  removeStagedCertificate,
+  stageSignalkCertificate,
+  StagedCertificate,
+  stagedCertificateDigest,
+} from "./tls.js";
 import { IRouter } from "express";
 import { Config, ConfigSchema } from "./config/schema.js";
 import {
@@ -24,7 +33,10 @@ import {
   probeSignalkEndpoint,
   resolveProbeHttpPort,
 } from "./signalk-probe.js";
-import { probeSignalkDatasource } from "./grafana-datasource-probe.js";
+import {
+  FetchLike,
+  probeSignalkDatasource,
+} from "./grafana-datasource-probe.js";
 import {
   handleDashboardFile,
   handleDashboardManifest,
@@ -54,7 +66,10 @@ interface App {
   setPluginError: (msg: string) => void;
   getDataDirPath: () => string;
   // Signal K server settings; the ports it actually listens on.
-  config?: { settings?: { port?: unknown; sslport?: unknown } };
+  config?: {
+    configPath?: string;
+    settings?: { port?: unknown; sslport?: unknown };
+  };
   savePluginOptions?: (
     options: object,
     cb: (err: NodeJS.ErrnoException | null) => void,
@@ -127,7 +142,7 @@ function signalkBaseFromEndpoint(
   };
 }
 
-// Hash every datasource YAML so a change to any of them (questdb or signalk) forces a recreate — Grafana reads provisioning only at boot, and signalk-container's drift detection diffs the mount path, not file contents. Tag/env/volumes/ports drift is the manager's job now.
+// Hash every datasource YAML and the staged certificate so a change to any of them forces a recreate — Grafana reads both only at boot, and signalk-container's drift detection diffs the mount path, not file contents. Tag/env/volumes/ports drift is the manager's job now.
 function computeProvisioningHash(dataDir: string): string {
   const readDatasourceYaml = (name: string): string => {
     try {
@@ -139,26 +154,40 @@ function computeProvisioningHash(dataDir: string): string {
       return "";
     }
   };
-  return createHash("sha256")
+  const hash = createHash("sha256")
     .update(readDatasourceYaml("questdb.yaml"))
     .update("\0")
-    .update(readDatasourceYaml("signalk.yaml"))
-    .digest("hex");
+    .update(readDatasourceYaml("signalk.yaml"));
+  const certificate = stagedCertificateDigest(dataDir);
+  if (certificate) hash.update("\0").update(certificate);
+  return hash.digest("hex");
 }
+
+// WHY the fallback: plugins live at <configPath>/plugin-config-data/<id> when the server does not hand out its config path.
+function signalkConfigPath(app: App, dataDir: string): string {
+  return app.config?.configPath ?? resolve(dataDir, "..", "..");
+}
+
+const NO_CERTIFICATE =
+  "HTTPS is on, but Signal K has no certificate (ssl-cert.pem and ssl-key.pem in its " +
+  "config directory), so Grafana serves plain http. Turn on SSL under Server → Settings " +
+  "or issue one with signalk-ssl, then restart Signal K.";
 
 // WHY probe through Grafana: the in-process endpoint probe can confirm a port the Grafana container cannot reach (reverse proxy, localhost bind); only the container-side view is truthful.
 async function startupStatusMessage(
   grafanaUrl: string,
+  grafanaFetch: FetchLike,
   config: Config,
   log: (msg: string) => void,
 ): Promise<string> {
-  const running = `Grafana running at port ${config.grafanaPort}`;
+  const over = grafanaUrl.startsWith("https:") ? " over HTTPS" : "";
+  const running = `Grafana running at port ${config.grafanaPort}${over}`;
   // WHY skip without anonymous access: the probe rides the anonymous Viewer; authenticating with a possibly-stale password trips Grafana's lockout.
   if (config.anonymousAccess === false) return running;
   let lastError: string | undefined;
   for (let attempt = 0; attempt < 3; attempt++) {
     if (attempt > 0) await new Promise((r) => setTimeout(r, 2000));
-    const probe = await probeSignalkDatasource(grafanaUrl);
+    const probe = await probeSignalkDatasource(grafanaUrl, grafanaFetch);
     if (probe.reachable) return running;
     lastError = probe.error;
     log(`startup datasource probe attempt ${attempt + 1}: ${probe.error}`);
@@ -166,7 +195,7 @@ async function startupStatusMessage(
   // WHY 404 is special: no proxy route means the datasource plugin isn't installed yet (background preinstall pending/offline) — not an endpoint problem, so don't send the user chasing ports.
   if (lastError === "HTTP 404") {
     return (
-      `Grafana running at port ${config.grafanaPort}; the Signal K ` +
+      `${running}; the Signal K ` +
       "datasource plugin is still installing in the background (needs " +
       "grafana.com reachable) — dashboards work once it lands"
     );
@@ -176,7 +205,7 @@ async function startupStatusMessage(
     : "if Signal K sits behind a reverse proxy or binds to localhost only, " +
       "set the plugin's Signal K server URL override (e.g. http://<lan-ip>:80)";
   return (
-    `Grafana running at port ${config.grafanaPort}, but its Signal K ` +
+    `${running}, but its Signal K ` +
     `datasource cannot reach the server (${lastError ?? "unreachable"}) — ${hint}`
   );
 }
@@ -193,6 +222,13 @@ export default (app: App) => {
   let currentContainerConfig: ContainerConfig | null = null;
   let panelRouter: IRouter | null = null;
   let updateRoutesRegistered = false;
+  // Set per start: whether Grafana serves the staged certificate.
+  let certificate: StagedCertificate | null = null;
+
+  const grafanaUrl = (port: number) =>
+    `${certificate ? "https" : "http"}://127.0.0.1:${port}`;
+  const grafanaFetch: FetchLike = (url, init) =>
+    certificate ? fetchUnverified(url, init) : fetch(url, init);
 
   // Mounts GET/POST /api/update/{check,apply} against the ManagedContainer — serialized applies, manager-side release checking. Runs when both the router and the container exist, whichever arrives second.
   function registerUpdateRoutesOnce() {
@@ -329,6 +365,29 @@ export default (app: App) => {
       }
     }
 
+    certificate = null;
+    let httpsProblem: string | null = null;
+    if (config.https === true) {
+      try {
+        certificate = stageSignalkCertificate(
+          signalkConfigPath(app, dataDir),
+          dataDir,
+        );
+        if (!certificate) httpsProblem = NO_CERTIFICATE;
+      } catch (err) {
+        httpsProblem = `HTTPS is on, but Signal K's certificate could not be copied for Grafana (${err instanceof Error ? err.message : String(err)}), so Grafana serves plain http.`;
+      }
+    }
+    if (!certificate) {
+      try {
+        removeStagedCertificate(dataDir);
+      } catch (err) {
+        app.debug(
+          `could not remove the staged certificate: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
     const containerConfig = await buildContainerConfig(
       containers,
       dataDir,
@@ -365,6 +424,13 @@ export default (app: App) => {
         defaultTag: "latest",
         buildConfig: (tag) => ({ ...currentContainerConfig!, tag }),
         readiness: { port: 3000, path: "/api/health", maxMs: 90_000 },
+        // WHY rewrite the scheme: the helper builds http:// readiness URLs, and with a certificate Grafana answers only TLS on that port.
+        fetchImpl: (url, init) =>
+          certificate
+            ? fetchUnverified(url.replace(/^http:/, "https:"), {
+                signal: init?.signal,
+              })
+            : fetch(url, { signal: init?.signal }),
         updates: {
           versionSource: { githubReleases: "grafana/grafana" },
           currentTag: () => currentConfig?.grafanaVersion ?? "latest",
@@ -386,8 +452,6 @@ export default (app: App) => {
     }
     writeFileSync(hashFile, provisioningHash);
 
-    const grafanaUrl = `http://127.0.0.1:${config.grafanaPort}`;
-
     try {
       await containers.execInContainer?.("signalk-grafana", [
         "grafana",
@@ -400,9 +464,16 @@ export default (app: App) => {
       app.debug("could not set admin password");
     }
 
-    if (healthy) {
+    if (httpsProblem) {
+      app.setPluginError(httpsProblem);
+    } else if (healthy) {
       app.setPluginStatus(
-        await startupStatusMessage(grafanaUrl, config, (msg) => app.debug(msg)),
+        await startupStatusMessage(
+          grafanaUrl(config.grafanaPort),
+          grafanaFetch,
+          config,
+          (msg) => app.debug(msg),
+        ),
       );
     } else {
       app.setPluginStatus(
@@ -508,7 +579,9 @@ export default (app: App) => {
     );
     try {
       await applyToken(dataDir, config, token);
-      app.setPluginStatus(`Grafana running at port ${config.grafanaPort}`);
+      app.setPluginStatus(
+        `Grafana running at port ${config.grafanaPort}${certificate ? " over HTTPS" : ""}`,
+      );
     } catch (err) {
       app.setPluginError(
         `Token approved but Grafana recreate failed: ${err instanceof Error ? err.message : String(err)}. ` +
@@ -548,7 +621,11 @@ export default (app: App) => {
     config: Config,
   ): Promise<ContainerConfig> {
     const bind = config.bindToAllInterfaces ? "0.0.0.0" : "127.0.0.1";
-    const mounts = await resolveGrafanaMounts(containers, dataDir);
+    const mounts = await resolveGrafanaMounts(
+      containers,
+      dataDir,
+      certificate?.dir,
+    );
     return {
       image: "grafana/grafana",
       tag: config.grafanaVersion ?? "latest",
@@ -567,6 +644,13 @@ export default (app: App) => {
         // in Grafana >= 13 and crash-loop the container offline (AGENTS.md).
         GF_PLUGINS_PREINSTALL: GRAFANA_PREINSTALL_PLUGINS,
         GF_SECURITY_ALLOW_EMBEDDING: "true",
+        ...(mounts.tlsDir
+          ? {
+              GF_SERVER_PROTOCOL: "https",
+              GF_SERVER_CERT_FILE: `${mounts.tlsDir}/${CERT_FILE}`,
+              GF_SERVER_CERT_KEY: `${mounts.tlsDir}/${KEY_FILE}`,
+            }
+          : {}),
         ...(config.subPath
           ? {
               GF_SERVER_ROOT_URL: `%(protocol)s://%(domain)s:%(http_port)s${config.subPath}`,
@@ -595,6 +679,7 @@ export default (app: App) => {
       await container?.stop();
       currentConfig = null;
       sessionEndpoint = null;
+      certificate = null;
     },
 
     registerWithRouter(router: IRouter) {
@@ -607,8 +692,8 @@ export default (app: App) => {
             res.status(503).json({ status: "not_running" });
             return;
           }
-          const grafanaUrl = `http://127.0.0.1:${currentConfig.grafanaPort}`;
-          const healthRes = await fetch(`${grafanaUrl}/api/health`, {
+          const url = grafanaUrl(currentConfig.grafanaPort);
+          const healthRes = await grafanaFetch(`${url}/api/health`, {
             signal: AbortSignal.timeout(3000),
           });
           if (!healthRes.ok) {
@@ -627,10 +712,11 @@ export default (app: App) => {
                   reachable: false,
                   error: "Anonymous access disabled; cannot probe datasource",
                 }
-              : await probeSignalkDatasource(grafanaUrl);
+              : await probeSignalkDatasource(url, grafanaFetch);
 
           res.json({
             status: "running",
+            protocol: certificate ? "https" : "http",
             port: currentConfig.grafanaPort,
             version: health.version || "unknown",
             signalk,
@@ -709,8 +795,7 @@ export default (app: App) => {
       router.post("/api/set-password", async (req, res) => {
         try {
           const containers = (globalThis as any).__signalk_containerManager as
-            | ContainerManagerApi
-            | undefined;
+            ContainerManagerApi | undefined;
           if (!containers?.getRuntime() || !containers.execInContainer) {
             res.status(503).json({ error: "Container manager not available" });
             return;

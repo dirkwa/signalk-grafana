@@ -118,6 +118,7 @@ QuestDB's `SAMPLE BY` handles time bucketing (e.g., `SAMPLE BY 10s`, `SAMPLE BY 
 | Setting               | Default           | Description                                                                                                                                                                |
 | --------------------- | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Grafana port          | `3001`            | Host port for Grafana UI                                                                                                                                                   |
+| HTTPS                 | `false`           | Serve Grafana with the certificate Signal K uses; see [Grafana over HTTPS](#grafana-over-https)                                                                            |
 | Image version         | `latest`          | Grafana Docker image tag                                                                                                                                                   |
 | Admin password        | `admin`           | Grafana admin password (applied on every start)                                                                                                                            |
 | Anonymous access      | `true`            | Allow viewing without login                                                                                                                                                |
@@ -129,6 +130,16 @@ QuestDB's `SAMPLE BY` handles time bucketing (e.g., `SAMPLE BY 10s`, `SAMPLE BY 
 | Bind to 0.0.0.0       | `false`           | Expose Grafana outside localhost                                                                                                                                           |
 | Sub-path              | empty             | Set to `/grafana/` when running behind a reverse proxy                                                                                                                     |
 | Auto-request token    | `true`            | On secured Signal K servers, request a device-access token                                                                                                                 |
+
+### Grafana over HTTPS
+
+Once Signal K runs with SSL, it sends a `Strict-Transport-Security` header. Browsers apply it to every port of the host, so after opening the Signal K admin UI they rewrite `http://<host>:3001` to `https://` too, and a Grafana that speaks plain http no longer opens. Grafana panels embedded in a Signal K webapp served over https are blocked as mixed content for the same reason. Opening Grafana by IP address still works, since browsers don't apply HSTS to IP addresses.
+
+Turn on **HTTPS** and Grafana serves the certificate Signal K serves, whether Signal K generated it or [signalk-ssl](https://github.com/dirkwa/signalk-ssl) issued it, so a device that trusts Signal K trusts Grafana too. The **Open Grafana** link switches to `https://`.
+
+- On every start the plugin copies `ssl-cert.pem`, `ssl-chain.pem` and `ssl-key.pem` from the Signal K config directory to `tls/` in its data directory and mounts that into the container. The copies are group-readable (`0640`), because Signal K keeps its own files at `0600` and Grafana runs as a different user in its container.
+- A renewed certificate reaches Grafana when Signal K restarts, the same moment Signal K itself starts using it: the plugin sees the new certificate and recreates the container.
+- If Signal K has no certificate yet, Grafana keeps serving plain http and the plugin status says so. Turn on SSL under Server → Settings, or issue a certificate with signalk-ssl, and restart Signal K.
 
 ### Secured Signal K servers
 

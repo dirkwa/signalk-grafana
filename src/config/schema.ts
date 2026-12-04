@@ -15,6 +15,17 @@ export const ConfigSchema = Type.Object({
       "(GF_PLUGINS_PREINSTALL); when pinning one, install the Signal K " +
       "datasource plugin manually.",
   }),
+  https: Type.Optional(
+    Type.Boolean({
+      default: false,
+      title: "Serve Grafana over HTTPS",
+      description:
+        "Serve Grafana with the certificate Signal K uses (its own, or one issued by signalk-ssl), " +
+        "so its address becomes https://. Needed once Signal K runs with SSL: browsers then refuse " +
+        "plain http on every port of that host. A renewed certificate reaches Grafana when Signal K " +
+        "restarts.",
+    }),
+  ),
   adminPassword: Type.String({
     default: "admin",
     title: "Admin password",
