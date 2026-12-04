@@ -111,6 +111,16 @@ Same shape as `mayara-server-signalk-plugin`. On `start()`, if the cached token 
 
 Streaming queries on secured SK do not authenticate. The `tkurki-signalk-datasource` opens the WebSocket from the browser (`window.location.host`) where `secureJsonData.token` is not accessible by design — Grafana's `routes[].headers` apply to HTTP proxy requests only, not WS upgrades. Explore / history queries work; live-updating dashboards on secured SK do not. Tracked upstream at [tkurki/signalk-grafana-datasource#12](https://github.com/tkurki/signalk-grafana-datasource/issues/12) with three proposed fix paths (frontend-exposed token, cookie auth, switch streaming to HTTP polling) — left to the upstream maintainer to choose since it's a security-policy decision. Users hitting this should use the QuestDB datasource for live-updating panels (the intended architecture for the dirkwa signalk+questdb+grafana stack).
 
+## Releases
+
+release-please owns them. A push to master that carries a releasable commit (the `gate` job in [.github/workflows/release-please.yml](.github/workflows/release-please.yml)) opens or updates a `chore: release X.Y.Z` PR that bumps `package.json`. Merging that PR creates the tag and the GitHub Release, then dispatches [publish.yml](.github/workflows/publish.yml) on the tag, which runs `npm publish --provenance` through npm trusted publishing.
+
+- **The commit type decides.** `feat` bumps minor, `fix`/`perf` patch, `!` or a `BREAKING CHANGE:` footer major; `build(deps)` releases too. `chore`, `docs`, `ci`, `test` and `build(deps-dev)` do not propose a release. A `Release-As: X.Y.Z` footer sets the version; ask Dirk before using one.
+- **The notes are GitHub's generated ones**: every PR merged since the last tag, with its author and a link, sorted by label per [.github/release.yml](.github/release.yml). [label-by-title.yml](.github/workflows/label-by-title.yml) sets that label from the PR title, so the title must be a Conventional Commit that says what changed. There is no CHANGELOG.md.
+- **Never merge a release PR without Dirk's approval.** That merge publishes to npm.
+- **Pre-releases** (`vX.Y.Z-beta.N`, `vX.Y.Z-rc.N`) are tags pushed by hand; publish.yml creates their Release and publishes them under the `beta` dist-tag.
+- **label-by-title runs on `pull_request_target`**, which GitHub blocks in public repos unless a policy allows it. The repo has one under Settings → Actions → Policies, scoped to that one file. That trigger runs with write access, so the workflow must never check out or run anything from the PR.
+
 ## Conventions
 
 - **No comments restating what the code does** — Signal K maintainers and the project author dislike echo comments. Comments should explain _why_ something non-obvious is the way it is (e.g. "Grafana doesn't hot-reload, so we install via env var"), not narrate the diff.
