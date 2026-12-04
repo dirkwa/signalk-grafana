@@ -69,7 +69,7 @@ curl -u admin:<pw> http://127.0.0.1:3001/api/datasources
 curl -u admin:<pw> http://127.0.0.1:3001/api/datasources/proxy/uid/signalk/signalk
 ```
 
-With the `https` option on, Grafana answers only TLS on that port, and its certificate names the boat's hostnames, not `127.0.0.1`. Verify it against the CA that issued it (signalk-ssl's root) under a name it carries, or skip verification for a quick local check:
+With the `https` option on, Grafana answers only TLS on that port, and its certificate names the boat's hostnames, usually not `127.0.0.1`. Verify it against the CA that issued it (signalk-ssl's root) under a name it carries, or skip verification for a quick local check:
 
 ```bash
 curl --cacert <ca.pem> --resolve <boat-host>:3001:127.0.0.1 -u admin:<pw> https://<boat-host>:3001/api/datasources
