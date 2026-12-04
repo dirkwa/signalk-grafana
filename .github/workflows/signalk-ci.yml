@@ -3,7 +3,7 @@
 #
 # Calls the shared SignalK reusable workflow which tests this
 # plugin across Linux x64, Linux arm64, macOS, and Windows on
-# Node 22 + 24. armv7/Cerbo GX and the Signal K integration
+# Node 24 + 26. armv7/Cerbo GX and the Signal K integration
 # test are opt-in — the auto-run job below disables armv7 and
 # enables integration; use the manual trigger to override.
 # ─────────────────────────────────────────────────────────────
@@ -40,9 +40,9 @@ on:
         default: ""
         type: string
       node-versions:
-        description: 'JSON array of Node versions, example: ["22","24"]'
+        description: 'JSON array of Node versions, example: ["24","26"]'
         required: false
-        default: '["22", "24"]'
+        default: '["24", "26"]'
         type: string
       enable-armv7:
         description: Run armv7 (Cerbo GX) tests via QEMU
@@ -68,7 +68,7 @@ jobs:
     with:
       test-command: npm test
       build-command: npm run build --if-present
-      node-versions: '["22", "24"]'
+      node-versions: '["24", "26"]'
       enable-armv7: false
       enable-signalk-integration: true
       signalk-server-versions: '["latest"]'
