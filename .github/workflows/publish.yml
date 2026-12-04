@@ -11,8 +11,10 @@ on:
   # the ref: every job reads github.ref_name, so a dispatch against v1.2.3
   # behaves exactly like the push that created it.
   #
-  # Delete any release the failed attempt left behind first (a half-succeeded
-  # attempt can leave a draft), or creating it again will collide.
+  # For a pre-release tag, delete any release the failed attempt left behind
+  # first (a half-succeeded attempt can leave a draft), or creating it again
+  # will collide. A stable tag's Release is release-please's and stays: this
+  # workflow does not create one for it, so a retry only publishes.
   workflow_dispatch:
 
 jobs:
