@@ -15,7 +15,7 @@ Runs Grafana in a container (via [signalk-container](https://github.com/dirkwa/s
 - **One-click update** -- check for new Grafana versions and update from the config panel
 - **Password management** -- set admin password from Signal K config panel
 - **Config panel** -- Grafana status with direct link, settings, all in Admin UI
-- **Backup & restore integration** -- exposes `/api/full-export/{db,dashboards,provisioning}` endpoints for [signalk-backup](https://github.com/dirkwa/signalk-backup) to pull a consistent SQLite checkpoint plus dashboard JSONs and provisioning YAMLs. On plugin start, if a kopia restore left a staged `grafana.db` on disk but the live one is missing, it's automatically copied into place before Grafana starts -- dashboards and datasources come back without any manual step.
+- **Backup & restore integration** -- gives [signalk-backup](https://github.com/dirkwa/signalk-backup) a consistent SQLite checkpoint plus dashboard JSONs and provisioning YAMLs. signalk-backup reads them inside the Signal K server, so backups work with server security on; the same data stays available at `/api/full-export/{db,dashboards,provisioning}`. On plugin start, if a kopia restore left a staged `grafana.db` on disk but the live one is missing, it's automatically copied into place before Grafana starts -- dashboards and datasources come back without any manual step.
 
 ## How It Works
 
