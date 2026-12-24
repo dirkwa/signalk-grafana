@@ -3,6 +3,7 @@ import { createReadStream } from "fs";
 import { lstat, mkdir, readdir, stat, unlink } from "fs/promises";
 import { createHash } from "crypto";
 import { join, normalize, relative, sep } from "path";
+import { addAbortSignal, type Readable } from "stream";
 import { pipeline } from "stream/promises";
 import { DatabaseSync, backup } from "node:sqlite";
 
@@ -13,10 +14,27 @@ export interface ExportRequest {
   params: Record<string, string | string[] | undefined>;
 }
 
-// signalk-backup pulls these endpoints over loopback HTTP; this module
-// gives it a consistent SQLite checkpoint of grafana.db plus the
-// dashboard JSONs and provisioning YAMLs. Mirrors the signalk-questdb
-// export pattern so signalk-backup can treat both plugins uniformly.
+// The full export signalk-backup reads: a consistent SQLite checkpoint
+// of grafana.db plus the dashboard JSONs and provisioning YAMLs. It is
+// served over HTTP (the handle* functions) and offered in process under
+// the PropertyValue BACKUP_EXPORT_PROPERTY, whose contract is
+// signalk-backup's docs/export-offers.md; the in-process path needs no
+// login, so exports work when server security is on. Both paths share
+// the open* functions. Mirrors the signalk-questdb export pattern so
+// signalk-backup can treat both plugins uniformly.
+
+export const BACKUP_EXPORT_PROPERTY = "signalk-backup:exporters";
+const PLUGIN_ID = "signalk-grafana";
+
+// An export that failed, with the status the HTTP route answers.
+export class ExportError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
 
 // `/var/lib/grafana` is bind-mounted to `<dataDir>/grafana-data` (see
 // src/index.ts where the container config is built). Both the live DB
@@ -70,6 +88,14 @@ let inflightReaders = 0;
 
 function defaultLog(msg: string): void {
   console.error(`[full-export] ${msg}`);
+}
+
+function sendExportError(res: Response, err: unknown): void {
+  if (err instanceof ExportError) {
+    sendError(res, err.status, err.message);
+  } else {
+    sendError(res, 500, err instanceof Error ? err.message : "stream failed");
+  }
 }
 
 function sendError(res: Response, status: number, message: string): void {
@@ -143,45 +169,53 @@ async function runCheckpoint(deps: FullExportDeps): Promise<string> {
   return hostPath;
 }
 
+// Coalesce: piggyback on any in-flight checkpoint AND keep the
+// checkpoint file alive until the last coalesced reader finishes
+// streaming it. Increment before the await so a request arriving
+// during another request's streaming phase still pins the file.
+export async function openDbCheckpoint(
+  deps: FullExportDeps,
+): Promise<Readable> {
+  inflightReaders++;
+  if (!inflightDbExport) {
+    inflightDbExport = runCheckpoint(deps).then(() => undefined);
+  }
+  try {
+    await inflightDbExport;
+  } catch (err) {
+    releaseReader();
+    throw new ExportError(
+      500,
+      err instanceof Error ? err.message : "checkpoint failed",
+    );
+  }
+  const stream = createReadStream(join(deps.dataDir, CHECKPOINT_HOST_SUBPATH));
+  stream.once("close", releaseReader);
+  return stream;
+}
+
 export async function handleDbExport(
   _req: ExportRequest,
   res: Response,
   deps: FullExportDeps,
 ): Promise<void> {
-  // Coalesce: piggyback on any in-flight checkpoint AND keep the
-  // checkpoint file alive until the last coalesced reader finishes
-  // streaming it. Increment before the await so a request arriving
-  // during another request's streaming phase still pins the file.
-  inflightReaders++;
-  if (!inflightDbExport) {
-    inflightDbExport = runCheckpoint(deps).then(() => undefined);
-  }
-
-  let hostPath: string;
+  let source: Readable;
   try {
-    await inflightDbExport;
-    hostPath = join(deps.dataDir, CHECKPOINT_HOST_SUBPATH);
+    source = await openDbCheckpoint(deps);
   } catch (err) {
-    sendError(
-      res,
-      500,
-      err instanceof Error ? err.message : "checkpoint failed",
-    );
-    await releaseReader();
+    sendExportError(res, err);
     return;
   }
 
   res.setHeader("content-type", "application/octet-stream");
   try {
-    await pipeline(createReadStream(hostPath), res);
+    await pipeline(source, res);
   } catch (err) {
     (deps.log ?? defaultLog)(
       `stream failed: ${err instanceof Error ? err.message : String(err)}`,
     );
     // Response is already in-flight; can't change status. The client
     // sees a truncated body and treats it as a failed download.
-  } finally {
-    await releaseReader();
   }
 }
 
@@ -203,7 +237,7 @@ export async function handleDbExport(
 // hidden subdir of an already-private bind mount, ~MB scale, owned
 // by the SignalK user — until the next scheduled export overwrites
 // it. Worst-case crash-before-next-export leaves one stale file there.
-async function releaseReader(): Promise<void> {
+function releaseReader(): void {
   inflightReaders--;
   if (inflightReaders > 0) return;
   inflightDbExport = null;
@@ -267,21 +301,122 @@ async function buildManifest(
   return out;
 }
 
-export async function handleDashboardManifest(
-  _req: ExportRequest,
-  res: Response,
+export async function dashboardManifest(
   deps: FullExportDeps,
+): Promise<ManifestEntry[]> {
+  return buildManifest(join(deps.dataDir, DASHBOARDS_SUBDIR), false);
+}
+
+export async function provisioningManifest(
+  deps: FullExportDeps,
+): Promise<ManifestEntry[]> {
+  return buildManifest(join(deps.dataDir, PROVISIONING_SUBDIR), true);
+}
+
+async function manifestResponse(
+  res: Response,
+  build: () => Promise<unknown>,
 ): Promise<void> {
   try {
-    const root = join(deps.dataDir, DASHBOARDS_SUBDIR);
-    const dashboards = await buildManifest(root, false);
-    res.json({ dashboards });
+    res.json(await build());
   } catch (err) {
     sendError(
       res,
       500,
       err instanceof Error ? err.message : "manifest build failed",
     );
+  }
+}
+
+export async function handleDashboardManifest(
+  _req: ExportRequest,
+  res: Response,
+  deps: FullExportDeps,
+): Promise<void> {
+  await manifestResponse(res, async () => ({
+    dashboards: await dashboardManifest(deps),
+  }));
+}
+
+export async function handleProvisioningManifest(
+  _req: ExportRequest,
+  res: Response,
+  deps: FullExportDeps,
+): Promise<void> {
+  await manifestResponse(res, async () => ({
+    files: await provisioningManifest(deps),
+  }));
+}
+
+// lstat (not stat) so we see the symlink itself rather than its target.
+// Refusing symlinks closes the "plant a symlink inside /dashboards
+// pointing to /etc/passwd" hole — safeJoin only does lexical containment
+// so it can't detect that on its own.
+async function openRegularFile(
+  filePath: string,
+  missing: string,
+): Promise<Readable> {
+  let st;
+  try {
+    st = await lstat(filePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new ExportError(404, missing);
+    }
+    throw err;
+  }
+  if (st.isSymbolicLink()) {
+    throw new ExportError(400, "symlink rejected");
+  }
+  if (!st.isFile()) {
+    throw new ExportError(404, "not a file");
+  }
+  return createReadStream(filePath);
+}
+
+export async function openDashboardFile(
+  deps: FullExportDeps,
+  name: string,
+): Promise<Readable> {
+  // SAFE_FILENAME allows `.` and `..` as a side-effect of `[a-zA-Z0-9._-]+`,
+  // so reject them explicitly. Without this they'd hit safeJoin and produce
+  // a 500 with a "path escapes root" message that leaks an internal detail
+  // (and is the wrong status — the input is malformed, not the runtime).
+  if (name === "." || name === ".." || !SAFE_FILENAME.test(name)) {
+    throw new ExportError(400, "invalid dashboard name");
+  }
+  const root = join(deps.dataDir, DASHBOARDS_SUBDIR);
+  return openRegularFile(safeJoin(root, name), "dashboard not found");
+}
+
+// Reject any segment containing `..` even before joining, then run
+// safeJoin to refuse anything that escapes the provisioning root.
+export async function openProvisioningFile(
+  deps: FullExportDeps,
+  relPath: string,
+): Promise<Readable> {
+  const segments = relPath.split("/").filter(Boolean);
+  if (
+    segments.length === 0 ||
+    segments.some((s) => s === ".." || s === "." || !SAFE_FILENAME.test(s))
+  ) {
+    throw new ExportError(400, "invalid provisioning path");
+  }
+  const root = join(deps.dataDir, PROVISIONING_SUBDIR);
+  return openRegularFile(safeJoin(root, ...segments), "file not found");
+}
+
+async function fileResponse(
+  res: Response,
+  contentType: string,
+  open: () => Promise<Readable>,
+): Promise<void> {
+  try {
+    const source = await open();
+    res.setHeader("content-type", contentType);
+    await pipeline(source, res);
+  } catch (err) {
+    sendExportError(res, err);
   }
 }
 
@@ -292,58 +427,9 @@ export async function handleDashboardFile(
 ): Promise<void> {
   const rawName = req.params.name;
   const name = typeof rawName === "string" ? rawName : "";
-  // SAFE_FILENAME allows `.` and `..` as a side-effect of `[a-zA-Z0-9._-]+`,
-  // so reject them explicitly. Without this they'd hit safeJoin and produce
-  // a 500 with a "path escapes root" message that leaks an internal detail
-  // (and is the wrong status — the input is malformed, not the runtime).
-  if (name === "." || name === ".." || !SAFE_FILENAME.test(name)) {
-    sendError(res, 400, "invalid dashboard name");
-    return;
-  }
-  try {
-    const root = join(deps.dataDir, DASHBOARDS_SUBDIR);
-    const filePath = safeJoin(root, name);
-    // lstat (not stat) so we see the symlink itself rather than its
-    // target. Refusing symlinks closes the "plant a symlink inside
-    // /dashboards pointing to /etc/passwd" hole — safeJoin only does
-    // lexical containment so it can't detect that on its own.
-    const st = await lstat(filePath);
-    if (st.isSymbolicLink()) {
-      sendError(res, 400, "symlink rejected");
-      return;
-    }
-    if (!st.isFile()) {
-      sendError(res, 404, "not a file");
-      return;
-    }
-    res.setHeader("content-type", "application/json");
-    await pipeline(createReadStream(filePath), res);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") {
-      sendError(res, 404, "dashboard not found");
-      return;
-    }
-    sendError(res, 500, err instanceof Error ? err.message : "stream failed");
-  }
-}
-
-export async function handleProvisioningManifest(
-  _req: ExportRequest,
-  res: Response,
-  deps: FullExportDeps,
-): Promise<void> {
-  try {
-    const root = join(deps.dataDir, PROVISIONING_SUBDIR);
-    const files = await buildManifest(root, true);
-    res.json({ files });
-  } catch (err) {
-    sendError(
-      res,
-      500,
-      err instanceof Error ? err.message : "manifest build failed",
-    );
-  }
+  await fileResponse(res, "application/json", () =>
+    openDashboardFile(deps, name),
+  );
 }
 
 export async function handleProvisioningFile(
@@ -352,9 +438,7 @@ export async function handleProvisioningFile(
   deps: FullExportDeps,
 ): Promise<void> {
   // Express collapses path params on a single `:relPath` segment; the
-  // signalk-backup side url-encodes the slashes. Decode here and then
-  // run safeJoin to refuse anything that escapes the provisioning
-  // root. Reject any segment containing `..` even before joining.
+  // signalk-backup side url-encodes the slashes, so decode here.
   const rawRelPath = req.params.relPath;
   const encoded = typeof rawRelPath === "string" ? rawRelPath : "";
   let decoded: string;
@@ -364,43 +448,64 @@ export async function handleProvisioningFile(
     sendError(res, 400, "invalid path encoding");
     return;
   }
-  const segments = decoded.split("/").filter(Boolean);
-  if (segments.length === 0 || segments.some((s) => s === ".." || s === ".")) {
-    sendError(res, 400, "invalid provisioning path");
-    return;
-  }
-  for (const segment of segments) {
-    if (!SAFE_FILENAME.test(segment)) {
-      sendError(res, 400, "invalid provisioning path");
-      return;
-    }
-  }
+  // YAML — content-type is more about "give me bytes" than format
+  // detection on the consumer side, so use text/yaml for clarity.
+  await fileResponse(res, "text/yaml", () =>
+    openProvisioningFile(deps, decoded),
+  );
+}
 
-  try {
-    const root = join(deps.dataDir, PROVISIONING_SUBDIR);
-    const filePath = safeJoin(root, ...segments);
-    // Same lstat-rejects-symlinks hardening as the dashboard handler.
-    const st = await lstat(filePath);
-    if (st.isSymbolicLink()) {
-      sendError(res, 400, "symlink rejected");
-      return;
-    }
-    if (!st.isFile()) {
-      sendError(res, 404, "not a file");
-      return;
-    }
-    // YAML — content-type is more about "give me bytes" than format
-    // detection on the consumer side, so use text/yaml for clarity.
-    res.setHeader("content-type", "text/yaml");
-    await pipeline(createReadStream(filePath), res);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") {
-      sendError(res, 404, "file not found");
-      return;
-    }
-    sendError(res, 500, err instanceof Error ? err.message : "stream failed");
-  }
+export interface BackupExportOffer {
+  apiVersion: 1;
+  pluginId: string;
+  getJson(path: readonly string[]): Promise<unknown>;
+  getStream(
+    path: readonly string[],
+    opts: { signal: AbortSignal },
+  ): Promise<Readable>;
+}
+
+// getDeps answers null while the plugin is stopped.
+export function backupExportOffer(
+  getDeps: () => FullExportDeps | null,
+): BackupExportOffer {
+  const running = (): FullExportDeps => {
+    const deps = getDeps();
+    if (!deps) throw new Error(`${PLUGIN_ID} is not running`);
+    return deps;
+  };
+  const unknownPath = (path: readonly string[]) =>
+    new Error(`unknown export path: ${path.join("/")}`);
+
+  return {
+    apiVersion: 1,
+    pluginId: PLUGIN_ID,
+    getJson: async (path) => {
+      const deps = running();
+      if (path.length === 1 && path[0] === "dashboards") {
+        return { dashboards: await dashboardManifest(deps) };
+      }
+      if (path.length === 1 && path[0] === "provisioning") {
+        return { files: await provisioningManifest(deps) };
+      }
+      throw unknownPath(path);
+    },
+    getStream: async (path, { signal }) => {
+      signal.throwIfAborted();
+      const deps = running();
+      let source: Readable;
+      if (path.length === 1 && path[0] === "db") {
+        source = await openDbCheckpoint(deps);
+      } else if (path.length === 2 && path[0] === "dashboards") {
+        source = await openDashboardFile(deps, path[1]);
+      } else if (path.length === 2 && path[0] === "provisioning") {
+        source = await openProvisioningFile(deps, path[1]);
+      } else {
+        throw unknownPath(path);
+      }
+      return addAbortSignal(signal, source);
+    },
+  };
 }
 
 // Test-only escape hatch so the in-process lock can be reset between

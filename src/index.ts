@@ -38,6 +38,8 @@ import {
   probeSignalkDatasource,
 } from "./grafana-datasource-probe.js";
 import {
+  BACKUP_EXPORT_PROPERTY,
+  backupExportOffer,
   handleDashboardFile,
   handleDashboardManifest,
   handleDbExport,
@@ -65,6 +67,7 @@ interface App {
   setPluginStatus: (msg: string) => void;
   setPluginError: (msg: string) => void;
   getDataDirPath: () => string;
+  emitPropertyValue: (name: string, value: unknown) => void;
   // Signal K server settings; the ports it actually listens on.
   config?: {
     configPath?: string;
@@ -222,6 +225,15 @@ export default (app: App) => {
   // Set per start: whether Grafana serves the staged certificate, and why not when HTTPS is on.
   let certificate: StagedCertificate | null = null;
   let httpsProblem: string | null = null;
+  // WHY once per process: Signal K restarts the plugin on every config save, and PropertyValues keep every value, capped server-wide. The offer asks `exportRunning` when it is called.
+  let backupExportOffered = false;
+  let exportRunning = false;
+  const exportDeps = () => ({
+    dataDir: app.getDataDirPath(),
+    log: (msg: string) => {
+      app.debug(`full-export: ${msg}`);
+    },
+  });
 
   const grafanaUrl = (port: number) =>
     `${certificate ? "https" : "http"}://127.0.0.1:${port}`;
@@ -668,12 +680,21 @@ export default (app: App) => {
     schema: ConfigSchema,
 
     start(config: Config) {
+      exportRunning = true;
+      if (!backupExportOffered) {
+        app.emitPropertyValue(
+          BACKUP_EXPORT_PROPERTY,
+          backupExportOffer(() => (exportRunning ? exportDeps() : null)),
+        );
+        backupExportOffered = true;
+      }
       startSafely(app, () => asyncStart(config));
     },
 
     async stop() {
       // WHY: an in-flight token poller must not outlive the plugin and write a stale token after stop().
       tokenPollerCancelled = true;
+      exportRunning = false;
       // Serialized against any in-flight start/recreate; stops (never removes) the container and unregisters update detection. Never throws. The instance is kept so registered routes and serialization survive plugin restarts.
       await container?.stop();
       currentConfig = null;
@@ -765,12 +786,6 @@ export default (app: App) => {
       // kopia snapshot. See src/full-export.ts. The SQLite checkpoint
       // runs in-process via node:sqlite against the bind-mounted
       // grafana.db, so no container exec is required.
-      const exportDeps = () => ({
-        dataDir: app.getDataDirPath(),
-        log: (msg: string) => {
-          app.debug(`full-export: ${msg}`);
-        },
-      });
 
       router.get("/api/full-export/db", async (req, res) => {
         await handleDbExport(req, res, exportDeps());
