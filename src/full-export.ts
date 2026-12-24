@@ -14,19 +14,10 @@ export interface ExportRequest {
   params: Record<string, string | string[] | undefined>;
 }
 
-// The full export signalk-backup reads: a consistent SQLite checkpoint
-// of grafana.db plus the dashboard JSONs and provisioning YAMLs. It is
-// served over HTTP (the handle* functions) and offered in process under
-// the PropertyValue BACKUP_EXPORT_PROPERTY, whose contract is
-// signalk-backup's docs/export-offers.md; the in-process path needs no
-// login, so exports work when server security is on. Both paths share
-// the open* functions. Mirrors the signalk-questdb export pattern so
-// signalk-backup can treat both plugins uniformly.
-
+// Offered in process too (contract: signalk-backup's docs/export-offers.md), which needs no login when security is on.
 export const BACKUP_EXPORT_PROPERTY = "signalk-backup:exporters";
 const PLUGIN_ID = "signalk-grafana";
 
-// An export that failed, with the status the HTTP route answers.
 export class ExportError extends Error {
   constructor(
     readonly status: number,

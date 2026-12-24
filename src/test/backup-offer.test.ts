@@ -135,8 +135,7 @@ describe("plugin backup export offer", () => {
   });
 
   it("is emitted once per process and follows start and stop", async (t) => {
-    // A manager without a runtime ends asyncStart at once; the helper's
-    // wait timer is faked so it does not hold the test process open.
+    // No runtime ends asyncStart at once; the faked timer keeps the helper's wait from holding the process.
     t.mock.timers.enable({ apis: ["setTimeout"] });
     globals.__signalk_containerManager = {
       getRuntime: () => null,
